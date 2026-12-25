@@ -23,3 +23,7 @@ jobs:
         env:
           PYTHONPATH: src
         run: python3 -m powercast.cli demo
+      - name: Durable lifecycle
+        env:
+          PYTHONPATH: src
+        run: python3 examples/lifecycle.py

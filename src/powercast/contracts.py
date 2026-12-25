@@ -108,7 +108,7 @@ class ForecastRequest:
         cutoff = utc(self.as_of)
         targets = tuple(self.series.check_grid(t) for t in self.targets)
         q = tuple(number(x) for x in self.quantiles)
-        if not targets or targets[0] < cutoff:
+        if not targets or len(targets) > 10000 or targets[0] < cutoff:
             raise ValueError("nonempty future target grid required")
         if any(b - a != self.series.step for a, b in zip(targets, targets[1:])):
             raise ValueError("targets must be consecutive and unique")

@@ -1,167 +1,223 @@
 # Architecture and design decisions
 
-## Purpose and domain evidence
+## Domain and business requirements
 
-A trading service consumes forecasts as decision inputs; the execution
-framework controls how those forecasts are produced and validated. Market
-data reports establish the first domain constraints:
+Electricity-price forecasts are inputs to bidding, dispatch, planning and
+risk decisions. A forecasting service needs more than a prediction function:
+it must run models on the data actually available for a decision, validate
+results, replace models safely and make outputs traceable.
 
-- [ERCOT DAM Settlement Point Prices (NP4-190-CD)](https://www.ercot.com/mp/data-products/data-product-details?id=NP4-190-CD)
+Public ERCOT documentation establishes the initial market constraints:
+
+- [DAM Settlement Point Prices (NP4-190-CD)](https://www.ercot.com/mp/data-products/data-product-details?id=NP4-190-CD)
   covers resource nodes, hubs and load zones.
-- [ERCOT RT Settlement Point Prices (NP6-905-CD)](https://www.ercot.com/mp/data-products/data-product-details?id=NP6-905-CD)
+- [RT Settlement Point Prices (NP6-905-CD)](https://www.ercot.com/mp/data-products/data-product-details?id=NP6-905-CD)
   is a 15-minute settlement-price report derived from SCED prices.
-- [ERCOT market prices and correction notices](https://www.ercot.com/mktinfo/prices/)
-  distinguish the daily DAM and interval-based RT market and describe the
-  correction process.
-- [ERCOT Nodal Protocols, Section 4.1](https://www.ercot.com/files/docs/2025/07/31/August-1-2025-Nodal-Protocols.pdf#page=567)
+- [Market prices and corrections](https://www.ercot.com/mktinfo/prices/)
+  distinguish daily DAM and interval-based RT prices and describe corrections.
+- [Nodal Protocols, Section 4.1](https://www.ercot.com/files/docs/2025/07/31/August-1-2025-Nodal-Protocols.pdf#page=567)
   documents hourly DAM and quarter-hour RT energy settlement intervals.
 
-These references motivate the contracts; the implementation is not a full
-representation of ERCOT rules, an official parser or a source of settlement
-values. It intentionally does not hard-code actual bid closure times. The
-caller provides its decision cutoff and forecast target grid.
+These sources motivate the contracts. The library does not reproduce every
+market rule, official report format, or settlement calculation. The calling
+application chooses the decision cutoff, product and targets.
 
-| Domain need | Framework mechanism |
+| Domain/business need | Mechanism |
 |---|---|
-| Forecast before a bidding or dispatch decision | Explicit request cutoff, future aligned grid |
-| More than one market/location/product | Typed series ID and independent active model per series |
-| Negative, high and corrected prices | Finite signed numeric values and revision-aware snapshots |
-| Backtesting that does not see the future | Refit each fold on rows available at origin |
-| Reproducible output and evaluation | Immutable content hashes, lineage and truth-vintage IDs |
-| Avoid publishing an obsolete model | Atomic generation-based compare-and-swap; cutoff guard |
-| Replace model implementations | Stable adapter contract; versioned model identity |
-| Reliable evaluation | Reject incomplete target grids; pinball and median MAE |
+| Decision before bidding/dispatch deadline | Explicit request cutoff, future aligned grid |
+| Markets, locations and distinct products | Typed series ID; independent activation and publication |
+| Negative, high and corrected prices | Finite signed values; availability-vintage selection |
+| Weather or other known-future inputs | Separate valid/available timestamps; historical origin selection |
+| Reproducible historical testing | Walk-forward refit, frozen datasets, pinned truth |
+| Replace model family without service redesign | Versioned Model and FeatureModel adapter SDK |
+| Manage execution independently of callers | Durable asynchronous jobs, leases and bounded retries |
+| Prevent stale or superseded publication | Active generation fencing, monotonic origin, explicit staleness |
+| Audit and recovery | Immutable artifacts and job, activation, publication histories |
 
-## Component boundary
+## System context and containers
 
-The library is a synchronous, in-process model execution runtime plus an SDK.
-It is not the market data platform or trading application.
+```mermaid
+flowchart TB
+  Trader[Trading application]
+  Analyst[Research / operations user]
+  External[Price and weather data providers]
+  subgraph RuntimeSystem[Power Forecast Runtime]
+    Ingest[Normalized import and SDK]
+    API[Local REST / CLI]
+    Scheduler[Deterministic schedule tick]
+    DB[(Shared SQLite)]
+    Worker[Worker process pool]
+    Engine[Execution library]
+    Models[Trusted model adapters]
+  end
+  External --> Ingest
+  Ingest --> DB
+  Trader --> API
+  Analyst --> API
+  API --> DB
+  Scheduler --> DB
+  Worker --> DB
+  Worker --> Engine
+  Engine --> Models
+  Engine --> DB
+```
+
+The library is a synchronous in-process execution engine and SDK; the job
+queue and API wrap it in an asynchronous service boundary. A worker uses a
+frozen input dataset and the model catalog; fitting code executes inside the
+worker. Model code is trusted in-process Python, not untrusted request-side
+plugins. The data source and model interfaces do not depend on the transport.
+SQLite is a single-host implementation; the API and workers share a file.
+
+## Data contracts and temporal correctness
+
+A target-price observation has series, delivery, available_at and value.
+A known-future feature adds a feature name, valid_at, available_at and value.
+The provider must supply the earliest time the consuming system could have
+used that exact vintage, not a backfill's current download time.
+
+For training cutoff C, eligible targets must satisfy:
+
+1. available_at <= C
+2. delivery + interval <= C (conservative completed-history contract)
+3. requested series matches
+
+Choose the greatest eligible availability per delivery. Equal-time
+conflicting revisions are rejected; identical duplicates collapse. There is
+no implicit filling. Price data may be negative or zero.
+
+Feature-aware training constructs examples from historical labels and
+specified lead steps. For label delivery t and lead h, the historical origin
+is t minus h times the series interval. Each feature uses the greatest
+availability at or before that origin, even if training occurs much later.
+Future realized weather is excluded unless it was actually available by
+that historical origin. Missing examples are omitted; the regression adapter
+fails when any configured lead lacks sufficient examples. Prediction fails
+if a required contemporaneously available feature or lead is missing.
+
+All delivery keys are normalized to UTC. Local market-day grids enumerate
+between consecutive local midnights in UTC (not a constant 24-hour count).
+Chicago spring/autumn transition days contain 92/100 real-time quarters
+rather than 96. Repeated local hour labels remain distinct.
+
+## Execution lifecycle
 
 ```mermaid
 sequenceDiagram
-    participant App
+    participant Client
+    participant Q as Queue
+    participant W as Worker
     participant R as Runtime
-    participant S as Source / Snapshot
-    participant M as Model adapter
-    participant DB as Store
-    App->>R: train(series, cutoff, model identity)
-    R->>S: select available completed history
-    R->>M: fit(snapshot)
-    M-->>R: JSON-safe state
-    R->>DB: persist snapshot + training artifact
-    App->>DB: activate(expected generation)
-    App->>R: forecast(request)
-    R->>DB: pin active artifact and generation
-    R->>M: predict(state, request)
-    R->>DB: persist validated forecast
-    R-->>App: immutable forecast ID
+    participant D as Store
+    Client->>Q: Submit operation, dataset ID, idempotency key
+    Q->>D: Pin model generation where necessary
+    Q-->>Client: Job ID
+    W->>Q: Claim lease and attempt
+    W->>R: Execute pinned spec
+    R->>D: Immutable inputs, state and results
+    W->>Q: Fenced completion with result ID
+    Client->>D: Explicit promote or publish
+    D-->>Client: New generation or conflict
 ```
 
-Dependencies point toward contracts: the runtime calls a data source and
-model interface; built-in implementations may be replaced. SQLite is a
-local reference store rather than a distributed registry implementation.
-Model code is trusted in-process Python. No plugin discovery, code sandbox
-or untrusted serialized executable loading is implemented.
+Train, forecast, evaluate, backtest and retrain may be called directly or
+submitted as durable jobs. The job idempotency key is bound to the exact
+request and retry budget. Same request/key returns the original ID; a
+different payload with the same key conflicts. Forecast jobs pin the active
+model and generation at submission, and retraining jobs pin the baseline
+recipe generation. Input dataset IDs are immutable, insulating a job from
+later source replacement.
 
-## Temporal correctness
+Workers claim a transactional lease, renew it through a separate connection,
+and fence success/failure updates by lease token and expiry. An expired lease
+can be reclaimed; the attempt budget limits repeated crashes. Explicit
+transient errors can retry with bounded exponential delay; validation and
+unrecognized model errors are terminal. Running cancellation fences
+completion but is cooperative, not forced process termination. A stale
+worker can leave immutable artifacts but cannot complete a new worker's job
+or publish a forecast. Promotion and publication are distinct commands and
+are never implicit side effects of a job.
 
-A price record contains `series`, `delivery`, `available_at`, and
-`value`. The source must supply a truthful historical availability timestamp
-(the earliest time the consuming system could have used that exact revision,
-not its current download time). For training cutoff C, eligible observations
-must satisfy:
+## Walk-forward evaluation and retraining
 
-1. `available_at <= C`
-2. `delivery + interval <= C` (conservative completed-history contract)
-3. the requested series matches
+For each fold with decision cutoff C_i, targets T_i, scoring cutoff L_i:
 
-Select the revision with greatest eligible availability per delivery key.
-Conflicting values at equal availability fail; identical duplicates collapse.
-No forward filling is performed. A training adapter may require additional
-history or continuity; the trailing-mean adapter rejects gaps in its window.
+1. Select history at C_i and independently fit the configured recipe.
+2. Predict exact T_i using the trained artifact and feature vintages at C_i.
+3. Retrieve only truth revisions known at L_i, after delivery completes.
+4. Reject incomplete truth and score the exact target grid.
 
-The conservative v0.1 history rule intentionally excludes known future
-delivery prices. An extension should represent independent known-future
-features (e.g. a weather forecast issued before C) with their own availability
-and valid-time fields. Do not use future realized weather as model input.
+Increasing origins and non-overlapping targets avoid overlap in aggregate
+scores; folds must share series and quantiles. The same frozen source is
+used for the baseline and challenger in a retraining decision.
 
-The UTC timeline disambiguates repeated local times during DST. A daily
-market grid is enumerated between consecutive local midnights in UTC; it
-does not assume 24 hours. Target grids must be consecutive and unique.
+For error e = actual minus forecast, quantile pinball loss is
+max(q*e,(q-1)*e). Calibration is the observed fraction of labels at or
+below each predicted quantile. Outer interval coverage counts labels inside
+the lowest/highest requested quantiles and reports mean width. Point metrics
+for the median are MAE, RMSE and signed forecast-minus-actual bias. Aggregates
+weight by target count (RMSE aggregates squared errors before taking root).
+These pointwise quantiles do not represent joint trajectories or portfolio
+risk scenarios.
 
-## Walk-forward backtest and retraining
+Retraining compares **recipes refit historically**, not the currently fitted
+champion artifact against future data. The simple gate requires strict MAE
+improvement and a configured minimum fractional improvement, then trains
+the final challenger after truth cutoff. A zero-error baseline cannot pass
+the improvement test. A gate is not a statistical or operational production
+certificate; real acceptance needs untouched holdouts, calibration, spike
+slices, drift and operational validation.
 
-For fold i with decision cutoff C_i, targets T_i and scoring cutoff L_i:
+## Registry, publication and failure semantics
 
-1. Fit the specified recipe on its snapshot at C_i.
-2. Predict T_i using that training ID, never the currently active model.
-3. Retrieve truth known at L_i, after the final delivery interval completes.
-4. Reject incomplete truth; calculate metrics over exactly T_i.
-
-Folds must have increasing origins, non-overlapping targets and identical
-series/quantile contracts. Each backtest materializes a source read once.
-During a retraining decision the runtime uses one frozen read for both
-recipes, scores both on the same folds, and persists the same truth IDs.
-
-For errors e = actual - forecast, pinball loss is max(q*e, (q-1)*e).
-The median's MAE averages absolute errors and bias averages
-forecast minus actual. Fold metrics are weighted by target count.
-Pointwise quantiles do not describe a joint trajectory or storage-dispatch
-risk distribution.
-
-Retraining requires an active artifact and a cutoff no earlier than the
-folds' truth cutoffs and the active training cutoff. The gate compares
-**recipes refit historically**, not a previously fitted artifact against
-future data. Candidate MAE must be strictly smaller and satisfy the
-configured fractional improvement. A zero-MAE baseline cannot be improved
-by this criterion. The final candidate is fitted at the new cutoff; the
-gate records the original active generation and candidate training ID.
-Promotion is a separate explicit call, and an expired generation fails.
-This is a narrow deterministic gate; meaningful real-world acceptance
-requires untouched holdouts, calibration, extreme-price slices, operational
-constraints and independent validation.
-
-## Artifact and activation semantics
-
-Canonical, non-NaN JSON bodies are SHA-256 addressed; identical bodies
-deduplicate. Artifacts form the following reference graph:
+Immutable canonical JSON and raw binary payloads are SHA-256 addressed.
+The binary store never deserializes arbitrary executable objects. Artifact
+references are explicit:
 
 ```text
-training  -> snapshot
-forecast  -> training + active generation (when applicable)
-evaluation -> forecast + truth ID + metrics
-backtest  -> fold training + forecast + evaluation + truth IDs + metrics
-retraining -> baseline/candidate backtests + candidate training + prior generation
-active    -> training ID + generation
+dataset        -> normalized price/feature vintages
+training       -> snapshot + optional feature examples + adapter state
+forecast       -> training + optional feature inputs + active generation
+evaluation     -> forecast + truth + metrics
+backtest       -> fold training, forecast, truth, evaluation + metrics
+retraining     -> baseline/candidate backtests + new training + prior generation
+job            -> pinned dataset/spec + result ID + execution events
+active         -> training ID + generation + activation history
+published      -> forecast ID + generation + publication history
 ```
 
-SQLite stores artifacts and active pointers. Pointer updates use a write
-transaction and compare-and-swap generation (including explicit rollback).
-The cutoff guard rejects moving backwards unless rollback was requested.
-A forecast pins one ID and generation at entry; a later pointer change
-cannot silently substitute a different artifact. A normal retry with
-identical inputs and deterministic adapter state yields the same ID.
+Activation is compare-and-swap on generation; earlier cutoff replacement
+requires explicit rollback to a previously activated artifact. Existing
+v0.1 databases can record the current active pointer as a migration record,
+but do not reconstruct history that was never stored.
 
-The store is trusted local metadata, not an authorization boundary. A
-caller with direct database or Store access can bypass the higher-level
-promotion gate. Production must enforce approval and access control at
-the service boundary. This runtime persists successful stage outputs;
-it does not yet persist a separate job-state machine or failed attempt
-records. It intentionally raises errors instead of silently serving a
-fallback. Scheduler-level recovery, freshness policies, atomic publication
-of forecast generations, feature/binary version digests and distributed
-execution are future work.
+Publication checks that the forecast used the current active artifact and
+generation, that origin is not in the future, and that the delivery grid has
+not wholly expired. Older origins cannot replace newer ones even with a new
+model. Same-origin replacement requires a newer active generation; identical
+artifact retries are idempotent. This prevents out-of-order worker completion
+from overwriting newer output. Each publication is a complete one-series grid,
+not a mixture of generations. Serving returns explicit age, expired-grid and
+superseded-model flags. A stale result is inspectable, not silently advertised
+as current; the trading application decides whether to abstain or use an
+independently approved fallback. No silent automatic fallback is implemented.
 
-## Extension plan
+## Scheduling and operational scope
 
-| Port or layer | Next capability |
-|---|---|
-| Observation/feature source | CSV adapter; versioned historical and known-future covariates |
-| Model SDK | Seasonal baselines and ML adapters; model artifact URI/checksum and execution environment manifest |
-| Evaluation | Per-horizon/location/spike slices, calibration, independent holdout policies |
-| Execution | Durable jobs, queue, lease and retry coordinator; resource limits |
-| Store / serving | Portable object-store/SQL adapters, forecast publication generations and query API |
-| Operations | Observability, data freshness, failure recovery, shadow deployment and approval |
+A deterministic scheduler tick maps current UTC time to the latest due slot
+at or after an anchor. A schedule/slot key prevents duplicate queued work.
+Rolling targets use aligned UTC grids; next-day targets use an IANA market
+timezone and day offset. Retraining rules derive ordered recent historical
+folds and a truth-latency allowance. Each rule specifies an immutable dataset
+ID; a data integration process imports a new version and updates rule
+configuration. The tick does not catch up older slots and does not itself
+start a daemon, deploy anything or automatically activate candidates.
 
-Validate each capability with a deterministic local fixture before
-introducing live feeds, managed compute, or trading integration.
+The implementation is a local reference service. SQLite is not a multi-host
+coordination backend. Real deployment requires a durable distributed
+queue/orchestrator, object storage for large model binaries, a transactional
+registry, authenticating gateway/TLS, authorization and secret management,
+operational metrics/alerts, model code/environment digests and performance
+and recovery testing. The market data adapter assumes a normalized CSV with
+truthful source vintages, not direct market credentials. Model code, data
+imports and rule files are trusted operator-controlled inputs.
