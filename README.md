@@ -133,3 +133,7 @@ integration, distributed GPU execution, cloud infrastructure, calibrated
 market predictions, external authentication/TLS, or production capacity
 validation. Those are deployment and integration concerns described in the
 architecture and operations guides.
+
+## License
+
+The original project code is licensed under the [MIT License](LICENSE). Third-party model adapters, data sources, and dependencies supplied by users remain subject to their own terms.
